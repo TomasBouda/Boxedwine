@@ -530,12 +530,14 @@ struct WasmJitMtGroup {
     WasmJitMtGroupKind kind = WasmJitMtGroupKind::Imported;
     U32 instanceIdentity = 0;
     bool retired = false;
-    std::vector<U8> bytes; // unpatched merged module
+    // Unpatched merged module. Runtime groups have nothing to patch, so their
+    // process state shares this buffer instead of holding a second copy.
+    std::shared_ptr<const std::vector<U8>> bytes;
     std::vector<WasmJitMtGroupEntry> entries;
     std::vector<WasmJitMtGroupPatch> patches;
 };
 struct WasmJitMtGroupProcState {
-    std::vector<U8> patchedBytes;
+    std::shared_ptr<const std::vector<U8>> patchedBytes;
     std::vector<U32*> entryArrays;   // index parallel to group entries
     WasmJitMtModuleRef moduleRef;
 
@@ -581,7 +583,7 @@ static void wasmJitMtReleaseRuntimeGroupDefinitionIfUnusedLocked(U32 groupIdx) {
         }
     }
     WasmJitMtGroup& group = g_wasmMtGroups[groupIdx];
-    std::vector<U8>().swap(group.bytes);
+    group.bytes.reset();
     std::vector<WasmJitMtGroupEntry>().swap(group.entries);
     std::vector<WasmJitMtGroupPatch>().swap(group.patches);
     group.retired = true;
@@ -3708,7 +3710,7 @@ extern "C" int wasm_jit_mt_register_group(const void* bytes, int size) {
     WasmJitMtGroup& group = g_wasmMtGroups.back();
     group.kind = WasmJitMtGroupKind::Imported;
     group.instanceIdentity = (U32)g_wasmMtGroups.size() - 1;
-    group.bytes.assign(static_cast<const U8*>(bytes),
+    group.bytes = std::make_shared<const std::vector<U8>>(static_cast<const U8*>(bytes),
                        static_cast<const U8*>(bytes) + size);
     return (int)group.instanceIdentity;
 }
@@ -3732,7 +3734,7 @@ extern "C" void wasm_jit_mt_register_group_patch(int groupIdx, uint32_t offset,
     std::lock_guard<std::mutex> lock(g_wasmBlockBinariesMutex);
     if (groupIdx < 0 || (size_t)groupIdx >= g_wasmMtGroups.size()) return;
     WasmJitMtGroup& group = g_wasmMtGroups[groupIdx];
-    if (offset + 6 > group.bytes.size() || group.bytes[offset] != 0x41) {
+    if (offset + 6 > group.bytes->size() || (*group.bytes)[offset] != 0x41) {
         klog_fmt("[WASM JIT MT group] bad direct-call patch offset %u for group %d (dropped)", offset, groupIdx);
         return;
     }
@@ -5336,9 +5338,9 @@ static WasmJitMtGroupProcStatePtr wasmJitMtGroupProcStateLocked(U32 groupIdx, U3
     if (g_wasmJitMtModuleBrokerEnabled.load(std::memory_order_acquire)) {
         st->moduleRef = wasmJitMtAllocateModuleLocked(memoryId);
     }
-    st->patchedBytes = group.bytes;
     st->entryArrays.resize(group.entries.size(), nullptr);
     if (group.kind == WasmJitMtGroupKind::Runtime) {
+        st->patchedBytes = group.bytes;
         return g_wasmMtGroupProcState.emplace(key, st).first->second;
     }
     for (size_t i = 0; i < group.entries.size(); i++) {
@@ -5347,6 +5349,7 @@ static WasmJitMtGroupProcStatePtr wasmJitMtGroupProcStateLocked(U32 groupIdx, U3
             st->entryArrays[i] = new U32[count](); // zero-filled: un-promoted entries stay on guarded slow paths
         }
     }
+    auto patchedBytes = std::make_shared<std::vector<U8>>(*group.bytes);
     for (const WasmJitMtGroupPatch& patch : group.patches) {
         U32 v = 0;
         auto kt = g_wasmMtGroupByKey.find(patch.targetKey);
@@ -5355,13 +5358,14 @@ static WasmJitMtGroupProcStatePtr wasmJitMtGroupProcStateLocked(U32 groupIdx, U3
         }
         // 5-byte padded SLEB128 i32.const operand, same encoding as the ST
         // shell loader (offset validity checked at registration).
-        U8* data = st->patchedBytes.data() + patch.offset;
+        U8* data = patchedBytes->data() + patch.offset;
         data[1] = (U8)((v & 0x7f) | 0x80);
         data[2] = (U8)(((v >> 7) & 0x7f) | 0x80);
         data[3] = (U8)(((v >> 14) & 0x7f) | 0x80);
         data[4] = (U8)(((v >> 21) & 0x7f) | 0x80);
         data[5] = (U8)(((v >> 28) & 0x0f) | ((v & 0x80000000u) ? 0x70 : 0));
     }
+    st->patchedBytes = std::move(patchedBytes);
     return g_wasmMtGroupProcState.emplace(key, st).first->second;
 }
 
@@ -5767,7 +5771,8 @@ static void flushMtRuntimeBatch(CPU* cpu, const WasmJitFlushRequest& request) {
             WasmJitMtGroup group;
             group.kind = WasmJitMtGroupKind::Runtime;
             group.instanceIdentity = groupIdentity;
-            group.bytes = std::move(merged);
+            merged.shrink_to_fit();
+            group.bytes = std::make_shared<const std::vector<U8>>(std::move(merged));
             group.entries.reserve(entries.size());
             for (size_t i = 0; i < entries.size(); ++i) {
                 group.entries.push_back({0, "b" + std::to_string(i), (U32)entries[i].relocValues.size()});
@@ -5937,8 +5942,8 @@ static bool lazyInstallWasmJitBlockForWorker(int tableIndex) {
                 groupState =
                     wasmJitMtFindGroupProcStateLocked(ref.groupIdx, ref.moduleRef);
                 if (groupState) {
-                    groupBytes = groupState->patchedBytes.data();
-                    groupSize = (int)groupState->patchedBytes.size();
+                    groupBytes = groupState->patchedBytes->data();
+                    groupSize = (int)groupState->patchedBytes->size();
                     exportName = g_wasmMtGroups[ref.groupIdx].entries[ref.entryIdx].exportName;
                     const WasmJitMtGroup& group = g_wasmMtGroups[ref.groupIdx];
                     groupKind = (U32)group.kind;
@@ -6013,8 +6018,8 @@ int wasmJitTestInstantiateMtGroupEntry(U32 groupIdx, U32 entryIdx, KMemory* memo
             return -1;
         }
         state = wasmJitMtGroupProcStateLocked(groupIdx, memoryId);
-        bytes = state->patchedBytes.data();
-        size = (int)state->patchedBytes.size();
+        bytes = state->patchedBytes->data();
+        size = (int)state->patchedBytes->size();
         exportName = g_wasmMtGroups[groupIdx].entries[entryIdx].exportName.c_str();
         const WasmJitMtGroup& group = g_wasmMtGroups[groupIdx];
         groupKind = (U32)group.kind;
@@ -6159,8 +6164,8 @@ U64 wasmJitTestMtRuntimeGroupRetainedBytes() {
     std::lock_guard<std::mutex> lock(g_wasmBlockBinariesMutex);
     U64 result = 0;
     for (const WasmJitMtGroup& group : g_wasmMtGroups) {
-        if (group.kind == WasmJitMtGroupKind::Runtime) {
-            result += group.bytes.size();
+        if (group.kind == WasmJitMtGroupKind::Runtime && group.bytes) {
+            result += group.bytes->size();
         }
     }
     return result;
@@ -6219,7 +6224,7 @@ bool wasmJitTestInstallMtRuntimeGroup(const std::vector<U8>& bytes, U32 entryCou
             WasmJitMtGroup group;
             group.kind = WasmJitMtGroupKind::Runtime;
             group.instanceIdentity = groupIdentity;
-            group.bytes = bytes;
+            group.bytes = std::make_shared<const std::vector<U8>>(bytes);
             group.entries.reserve(entryCount);
             for (U32 i = 0; i < entryCount; ++i) {
                 group.entries.push_back({0, "b" + std::to_string(i), 0});
@@ -15428,8 +15433,8 @@ void JitWasmCodeGen::commitJIT(DecodedOp* op) {
                     if (groupArr && !m_relocValues.empty()) {
                         memcpy(groupArr, m_relocValues.data(), m_relocValues.size() * sizeof(U32));
                     }
-                    groupBytes = groupState->patchedBytes.data();
-                    groupSize = (int)groupState->patchedBytes.size();
+                    groupBytes = groupState->patchedBytes->data();
+                    groupSize = (int)groupState->patchedBytes->size();
                     groupExportName = entry.exportName.c_str();
                     const WasmJitMtGroup& group = g_wasmMtGroups[groupIdx];
                     groupKind = (U32)group.kind;
