@@ -17,6 +17,7 @@
  */
 
 #include "boxedwine.h"
+#include "../d3d7/d3d7.h"
 #ifdef BOXEDWINE_MULTI_THREADED
 
 namespace {
@@ -117,12 +118,36 @@ void BoxedWineCondition::signalAll() {
     this->c.notify_all();
 }
 
+#ifdef BOXEDWINE_D3D7
+// The thread that owns the native Direct3D layer's WebGL context runs GL work other threads hand
+// it while it waits: they wake it (d3d7.cpp), it runs the work with this condition unlocked and
+// returns as from a spurious wakeup, so the caller checks its condition again. True if it ran work.
+static bool serveD3D7(std::unique_lock<std::mutex>& lock) {
+    if (!d3d7IsGLThread() || !d3d7HasWaitingWork()) {
+        return false;
+    }
+    lock.unlock();
+    d3d7RunWaitingWork();
+    lock.lock();
+    return true;
+}
+#endif
+
 void BoxedWineCondition::wait(std::unique_lock<std::mutex>& lock) {
     KThread* thread = KThread::currentThread();
     if (!setThreadWaitingCondition(thread, shared_from_this())) {
         return;
     }
+#ifdef BOXEDWINE_D3D7
+    if (serveD3D7(lock)) {
+        clearThreadWaitingCondition(thread);
+        return;
+    }
+#endif
     this->c.wait(lock);
+#ifdef BOXEDWINE_D3D7
+    serveD3D7(lock);
+#endif
     clearThreadWaitingCondition(thread);
     if (parentCount) {
         for (int i = 0; i < MAX_PARENTS; i++) {
@@ -144,7 +169,16 @@ void BoxedWineCondition::waitWithTimeout(std::unique_lock<std::mutex>& lock, U32
     if (!setThreadWaitingCondition(thread, shared_from_this())) {
         return;
     }
+#ifdef BOXEDWINE_D3D7
+    if (serveD3D7(lock)) {
+        clearThreadWaitingCondition(thread);
+        return;
+    }
+#endif
     this->c.wait_for(lock, std::chrono::milliseconds(KSystem::emulatedMilliesToHost(ms)));
+#ifdef BOXEDWINE_D3D7
+    serveD3D7(lock);
+#endif
     clearThreadWaitingCondition(thread);
     if (parentCount) {
         for (int i = 0; i < MAX_PARENTS; i++) {

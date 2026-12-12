@@ -21,6 +21,16 @@ inline bool d3d7IsIndex(U32 index) {
 }
 
 void d3d7Call(CPU* cpu, U32 index);
+
+// Other threads' GL work is run by the thread that owns the layer's WebGL context, also while it
+// is blocked in the kernel (the game's main thread waits for its loader thread, which draws): the
+// layer wakes its condition and BoxedWineCondition::wait runs the work through these.
+// True on the host thread that owns the context.
+bool d3d7IsGLThread();
+// Whether other threads handed the GL thread work, read without a lock.
+bool d3d7HasWaitingWork();
+// Runs other threads' GL work if there is any; true if it ran some. Call without kernel locks held.
+bool d3d7RunWaitingWork();
 #endif
 
 #endif

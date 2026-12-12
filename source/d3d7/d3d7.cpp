@@ -33,6 +33,11 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -186,6 +191,8 @@ struct Surface : Object {
     bool memoryDirty = false;
     bool gpuDirty = false;
     bool uploadedKeyed = false;         // the texture has the colour key as alpha 0
+    bool depthClearPending = false;     // a z-buffer cleared off the GL thread, cleared when next bound
+    float pendingDepth = 1.0f;
     U32 level = 0, levels = 1;          // mip level of this surface; levels of the texture (top level)
     GLuint texture = 0, framebuffer = 0, depth = 0, boundDepth = 0;
     GLint wrapS = 0, wrapT = 0, minFilter = 0, magFilter = 0;  // texture parameters last set
@@ -263,7 +270,18 @@ struct State {
     std::unordered_set<U32> reported;
     U32 glThread = 0;
     U32 glContext = 0;
+    KThread* glKThread = nullptr;
     XWindowPtr window;
+    // GL work of other threads, run by the GL thread the next time it enters the layer.
+    struct GLJob {
+        const std::function<void()>* work;
+        bool done;
+    };
+    std::deque<GLJob*> glJobs;
+    std::condition_variable_any glJobsDone;
+    U32 glEntries = 0;              // calls the GL thread made into the layer
+    U32 glStalledAt = 0xffffffff;   // glEntries when the GL thread last did not come in time
+    U32 skippedDraws = 0;
     // GL objects of things released on another thread, deleted on the GL thread.
     std::vector<GLuint> deadTextures, deadFramebuffers, deadRenderbuffers, deadBuffers;
     GLuint program = 0, blitProgram = 0, streamVertices = 0, streamIndices = 0, dummyTexture = 0;
@@ -520,13 +538,83 @@ void destroy(Object* object) {
 
 // GL ----------------------------------------------------------------------------------------
 
+// True on the host thread that owns the WebGL context.
+thread_local bool onGLThreadNow = false;
+// Work other threads handed the GL thread and are waiting for, readable without the state lock.
+std::atomic<int> waitingGLJobs(0);
+// The lock of the call this host thread is in, released while it waits for the GL thread.
+thread_local std::unique_lock<std::recursive_mutex>* callLock = nullptr;
+
+// Runs the GL work other threads posted. GL thread only, with the state locked.
+void runGLJobs() {
+    State& s = state();
+    if (s.glJobs.empty()) {
+        return;
+    }
+    while (!s.glJobs.empty()) {
+        State::GLJob* job = s.glJobs.front();
+        s.glJobs.pop_front();
+        waitingGLJobs--;
+        (*job->work)();
+        job->done = true;
+    }
+    s.glJobsDone.notify_all();
+}
+
+// Runs work where the WebGL context is current. On the GL thread, or before there is a context,
+// it runs here; on another thread (the game loads missions on one of its own) it is handed to the
+// GL thread, which runs it the next time it enters the layer, while this thread waits with the
+// state unlocked; if the GL thread is blocked in the kernel, the wake-up below lets it run the work
+// there. False when the GL thread still did not come within two seconds (busy in the game's own
+// code), or has not come since it last did not; the caller then does what it can in guest memory.
+bool onGLThread(const std::function<void()>& work) {
+    State& s = state();
+    if (!s.glContext || onGLThreadNow || !callLock) {
+        work();
+        return true;
+    }
+    if (s.glStalledAt == s.glEntries) {
+        return false;
+    }
+    State::GLJob job = {&work, false};
+    s.glJobs.push_back(&job);
+    waitingGLJobs++;
+    // Wake the GL thread if it is blocked in the kernel (the game's main thread waiting for this
+    // one); it runs the work and goes back to waiting.
+    if (s.glKThread) {
+        BOXEDWINE_CONDITION cond;
+        {
+            BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(s.glKThread->waitingCondSync);
+            cond = s.glKThread->waitingCond;
+        }
+        if (cond) {
+            BOXEDWINE_CRITICAL_SECTION_WITH_CONDITION(cond);
+            BOXEDWINE_CONDITION_SIGNAL_ALL(cond);
+        }
+    }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!job.done) {
+        if (s.glJobsDone.wait_until(*callLock, deadline) == std::cv_status::timeout && !job.done) {
+            s.glJobs.erase(std::find(s.glJobs.begin(), s.glJobs.end(), &job));
+            waitingGLJobs--;
+            s.glStalledAt = s.glEntries;
+            static int reports = 0;
+            if (reports++ < 10) {
+                klog("d3d7: the GL thread is busy, another thread's GL work is done in guest memory");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 // Makes this thread's WebGL 2 context current on the window the game handed to
 // SetCooperativeLevel, the way glXCreateWindow + glXCreateContextAttribsARB + glXMakeCurrent do.
 bool ensureGL(CPU* cpu, DDraw* ddraw) {
     State& s = state();
     KThread* thread = cpu->thread;
     if (s.glContext) {
-        if (s.glThread != thread->id) {
+        if (!onGLThreadNow) {
             static int reports = 0;
             if (reports++ < 10) {
                 klog_fmt("d3d7: GL call from thread %d, the context belongs to thread %d", thread->id, s.glThread);
@@ -586,6 +674,8 @@ bool ensureGL(CPU* cpu, DDraw* ddraw) {
     thread->currentReadDrawable = window->id;
     s.glContext = context;
     s.glThread = thread->id;
+    s.glKThread = thread;
+    onGLThreadNow = true;
     s.window = window;
     klog_fmt("d3d7: WebGL context %d on thread %d, window %x %dx%d: %s", context, thread->id, window->id,
              window->width(), window->height(), (const char*)glGetString(GL_VERSION));
@@ -954,9 +1044,16 @@ bool syncToMemory(CPU* cpu, Surface* surface, U32* result) {
         return false;
     }
     if (surface->gpuDirty) {
-        if (surface->framebuffer && ensureGL(cpu, surface->ddraw)) {
-            readBack(cpu, surface);
-        } else {
+        bool read = false;
+        if (surface->framebuffer) {
+            onGLThread([&] {
+                if (ensureGL(cpu, surface->ddraw)) {
+                    readBack(cpu, surface);
+                    read = true;
+                }
+            });
+        }
+        if (!read) {
             static int reports = 0;
             if (reports++ < 10) {
                 klog_fmt("d3d7: cannot read back a %dx%d surface on thread %d", surface->width, surface->height,
@@ -1004,6 +1101,13 @@ bool bindTarget(CPU* cpu, Surface* surface) {
         }
         surface->boundDepth = depth;
         changed = true;
+    }
+    if (z && depth && z->depthClearPending) {
+        z->depthClearPending = false;
+        cEnable(GL_SCISSOR_TEST, false);
+        cDepthMask(GL_TRUE);
+        glClearDepthf(z->pendingDepth);
+        glClear(GL_DEPTH_BUFFER_BIT);
     }
     if (changed) {
         GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
@@ -1386,7 +1490,7 @@ Rect readRect(CPU* cpu, U32 address, const Surface* surface) {
 
 // Copies a rectangle of one surface onto another on the GPU, stretched, with the source colour
 // key as transparency if asked.
-U32 gpuBlt(CPU* cpu, Surface* dst, const Rect& d, Surface* src, const Rect& r, bool keyed) {
+U32 gpuBltOnGL(CPU* cpu, Surface* dst, const Rect& d, Surface* src, const Rect& r, bool keyed) {
     State& s = state();
     if (!ensureGL(cpu, dst->ddraw) || !ensurePrograms()) {
         return DDERR_GENERIC;
@@ -1435,6 +1539,17 @@ U32 gpuBlt(CPU* cpu, Surface* dst, const Rect& d, Surface* src, const Rect& r, b
     dst->gpuDirty = true;
     invalidateGL();
     return DD_OK;
+}
+
+const U32 BLT_IN_MEMORY = 0xffffffff;
+
+// BLT_IN_MEMORY when the GL thread is busy: the caller copies in guest memory instead.
+U32 gpuBlt(CPU* cpu, Surface* dst, const Rect& d, Surface* src, const Rect& r, bool keyed) {
+    U32 result = DDERR_GENERIC;
+    if (!onGLThread([&] { result = gpuBltOnGL(cpu, dst, d, src, r, keyed); })) {
+        return BLT_IN_MEMORY;
+    }
+    return result;
 }
 
 // Surface descriptions ----------------------------------------------------------------------
@@ -1812,8 +1927,13 @@ U32 lock(CPU* cpu, Surface* surface, U32 iface, U32 rect, U32 desc, U32 flags) {
     return DD_OK;
 }
 
-U32 colorFill(CPU* cpu, Surface* target, U32 rect, U32 colour) {
+U32 fillMemory(CPU* cpu, Surface* target, Rect r, U32 colour);
+
+U32 colorFillOnGL(CPU* cpu, Surface* target, U32 rect, U32 colour, bool gpu) {
     Rect r = readRect(cpu, rect, target);
+    if (!gpu) {
+        return fillMemory(cpu, target, r, colour);
+    }
     r.left = std::max(r.left, 0);
     r.top = std::max(r.top, 0);
     r.right = std::min(r.right, (S32)target->width);
@@ -1821,7 +1941,7 @@ U32 colorFill(CPU* cpu, Surface* target, U32 rect, U32 colour) {
     if (r.empty()) {
         return DD_OK;
     }
-    if (isGpuSurface(target)) {
+    {
         if (!ensureGL(cpu, target->ddraw)) {
             return DDERR_GENERIC;
         }
@@ -1840,6 +1960,17 @@ U32 colorFill(CPU* cpu, Surface* target, U32 rect, U32 colour) {
         invalidateGL();
         return DD_OK;
     }
+}
+
+// Fills a rectangle of the surface's guest memory with a colour in its pixel format.
+U32 fillMemory(CPU* cpu, Surface* target, Rect r, U32 colour) {
+    r.left = std::max(r.left, 0);
+    r.top = std::max(r.top, 0);
+    r.right = std::min(r.right, (S32)target->width);
+    r.bottom = std::min(r.bottom, (S32)target->height);
+    if (r.empty()) {
+        return DD_OK;
+    }
     U32 result;
     if (!syncToMemory(cpu, target, &result)) {
         return result;
@@ -1856,6 +1987,17 @@ U32 colorFill(CPU* cpu, Surface* target, U32 rect, U32 colour) {
     return DD_OK;
 }
 
+U32 colorFill(CPU* cpu, Surface* target, U32 rect, U32 colour) {
+    if (!isGpuSurface(target)) {
+        return colorFillOnGL(cpu, target, rect, colour, false);  // in guest memory
+    }
+    U32 result = DDERR_GENERIC;
+    if (!onGLThread([&] { result = colorFillOnGL(cpu, target, rect, colour, true); })) {
+        return colorFillOnGL(cpu, target, rect, colour, false);
+    }
+    return result;
+}
+
 // Blt without a fill: on the GPU when the destination is drawn by Direct3D, else in guest
 // memory (the same pixel size, stretched with the nearest pixels).
 U32 copyBlt(CPU* cpu, Surface* dst, U32 dstRect, Surface* src, U32 srcRect, U32 flags, U32 fx) {
@@ -1869,7 +2011,10 @@ U32 copyBlt(CPU* cpu, Surface* dst, U32 dstRect, Surface* src, U32 srcRect, U32 
             // TODO: a key given with the call; the game sets keys on its surfaces.
             notImplemented(M_IDirectDrawSurface7_Blt, DD_OK);
         }
-        return gpuBlt(cpu, dst, d, src, r, keyed);
+        U32 result = gpuBlt(cpu, dst, d, src, r, keyed);
+        if (result != BLT_IN_MEMORY) {
+            return result;
+        }
     }
     if (dst->bytesPerPixel() != src->bytesPerPixel()) {
         // TODO: conversions between pixel formats.
@@ -1947,7 +2092,7 @@ void swapContents(Surface* a, Surface* b) {
 
 // The back buffer becomes the front buffer and is shown; the old front buffer becomes the
 // last back buffer.
-U32 flip(CPU* cpu, Surface* primary) {
+U32 flipOnGL(CPU* cpu, Surface* primary) {
     if (!(primary->caps & DDSCAPS_FLIP) || primary->owner) {
         return DDERR_NOTFLIPPABLE;
     }
@@ -1976,7 +2121,7 @@ U32 flip(CPU* cpu, Surface* primary) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glBlitFramebuffer(0, 0, primary->width, primary->height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    KNativeSystem::getOpenGL()->glSwapBuffers(cpu->thread, s.window);
+    KNativeSystem::getOpenGL()->glSwapBuffers(s.glKThread, s.window);
     invalidateGL();
     double now = emscripten_get_now();
     if (!s.statsStart) {
@@ -1992,6 +2137,12 @@ U32 flip(CPU* cpu, Surface* primary) {
         s.processMs = 0;
     }
     return DD_OK;
+}
+
+U32 flip(CPU* cpu, Surface* primary) {
+    U32 result = DDERR_GENERIC;
+    onGLThread([&] { result = flipOnGL(cpu, primary); });
+    return result;
 }
 
 std::string guidKey(CPU* cpu, U32 address) {
@@ -2414,7 +2565,7 @@ void multiply(float* out, const float* a, const float* b) {
     memcpy(out, r, sizeof(r));
 }
 
-U32 clear(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour, U32 zBits, U32 stencil) {
+U32 clearOnGL(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour, U32 zBits, U32 stencil) {
     Surface* rt = device->target;
     if (!ensureGL(cpu, device->ddraw)) {
         return DDERR_GENERIC;
@@ -2466,6 +2617,46 @@ U32 clear(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour,
     }
     invalidateGL();
     return DD_OK;
+}
+
+// Clear off the GL thread when it is busy: the colour into guest memory, the z-buffer when the
+// target is next bound (the whole of it).
+U32 clearInMemory(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour, U32 zBits) {
+    Surface* rt = device->target;
+    if (flags & D3DCLEAR_TARGET) {
+        U32 rgba = ((colour >> 16) & 0xff) | (colour & 0xff00) | ((colour & 0xff) << 16) | (colour & 0xff000000);
+        U32 pixel = Converter(rt->format).fromRGBA(rgba);
+        const U32* vp = device->state.viewport;
+        if (!count || !rects) {
+            U32 result = fillMemory(cpu, rt, {(S32)vp[0], (S32)vp[1], (S32)(vp[0] + vp[2]), (S32)(vp[1] + vp[3])}, pixel);
+            if (result != DD_OK) {
+                return result;
+            }
+        } else {
+            for (U32 i = 0; i < count; i++) {
+                U32 r = rects + 16 * i;
+                U32 result = fillMemory(cpu, rt, {(S32)rd(cpu, r), (S32)rd(cpu, r + 4), (S32)rd(cpu, r + 8),
+                                                  (S32)rd(cpu, r + 12)}, pixel);
+                if (result != DD_OK) {
+                    return result;
+                }
+            }
+        }
+    }
+    Surface* z = attachedZ(rt);
+    if ((flags & D3DCLEAR_ZBUFFER) && z) {
+        z->depthClearPending = true;
+        memcpy(&z->pendingDepth, &zBits, 4);
+    }
+    return DD_OK;
+}
+
+U32 clear(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour, U32 zBits, U32 stencil) {
+    U32 result = DDERR_GENERIC;
+    if (!onGLThread([&] { result = clearOnGL(cpu, device, count, rects, flags, colour, zBits, stencil); })) {
+        return clearInMemory(cpu, device, count, rects, flags, colour, zBits);
+    }
+    return result;
 }
 
 // Drawing ---------------------------------------------------------------------------------------
@@ -2910,7 +3101,7 @@ void vertexAttribute(GLuint index, S32 offset, GLint size, GLenum type, GLboolea
 }
 
 // DrawPrimitive and its relatives: vertices from guest memory or a vertex buffer, 16-bit indices.
-U32 drawPrimitive(CPU* cpu, Device* device, U32 type, U32 fvf, U32 vertices, U32 vertexCount, U32 indices,
+U32 drawPrimitiveOnGL(CPU* cpu, Device* device, U32 type, U32 fvf, U32 vertices, U32 vertexCount, U32 indices,
                   U32 indexCount, VertexBuffer* vb, U32 startVertex) {
     State& s = state();
     GLenum mode = primitiveMode(type);
@@ -2974,6 +3165,19 @@ U32 drawPrimitive(CPU* cpu, Device* device, U32 type, U32 fvf, U32 vertices, U32
         klog_fmt("d3d7: first draw, FVF %x, %d vertices, GL error %x", fvf, vertexCount, glGetError());
     }
     return DD_OK;
+}
+
+U32 drawPrimitive(CPU* cpu, Device* device, U32 type, U32 fvf, U32 vertices, U32 vertexCount, U32 indices,
+                  U32 indexCount, VertexBuffer* vb, U32 startVertex) {
+    U32 result = DDERR_GENERIC;
+    bool drawn = onGLThread([&] { result = drawPrimitiveOnGL(cpu, device, type, fvf, vertices, vertexCount, indices, indexCount, vb, startVertex); });
+    if (!drawn) {
+        if (state().skippedDraws++ < 10) {
+            klog("d3d7: a draw on another thread was skipped while the GL thread was busy");
+        }
+        return DD_OK;
+    }
+    return result;
 }
 
 // ProcessVertices ---------------------------------------------------------------------------------
@@ -3634,10 +3838,53 @@ U32 call(CPU* cpu, U32 id) {
 
 } // namespace
 
+// Diagnostic: the methods threads other than the GL thread call, each logged the first time and
+// again at its 1000th, 10000th, ... call.
+void noteOtherThread(CPU* cpu, U32 id) {
+    State& s = state();
+    if (!s.glThread || cpu->thread->id == s.glThread) {
+        return;
+    }
+    static std::unordered_map<U32, U32> counts;
+    U32 n = ++counts[id];
+    if (n == 1 || n == 1000 || n == 10000 || n == 100000) {
+        const MethodName* m = methodName(id);
+        klog_fmt("d3d7: thread %d (GL thread %d) calls %s::%s, %d times so far", cpu->thread->id, s.glThread,
+                 m ? m->iface : "?", m ? m->method : "?", n);
+    }
+}
+
+bool d3d7IsGLThread() {
+    return onGLThreadNow;
+}
+
+bool d3d7HasWaitingWork() {
+    return waitingGLJobs.load() > 0;
+}
+
+bool d3d7RunWaitingWork() {
+    State& s = state();
+    std::unique_lock<std::recursive_mutex> lock(s.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || s.glJobs.empty()) {
+        return false;
+    }
+    s.glEntries++;
+    runGLJobs();
+    return true;
+}
+
 void d3d7Call(CPU* cpu, U32 index) {
-    std::lock_guard<std::recursive_mutex> lock(state().mutex);
+    std::unique_lock<std::recursive_mutex> lock(state().mutex);
+    std::unique_lock<std::recursive_mutex>* outer = callLock;
+    callLock = &lock;
+    if (onGLThreadNow) {
+        state().glEntries++;
+        runGLJobs();
+    }
+    noteOtherThread(cpu, index & 0xffff);
     EAX = call(cpu, index & 0xffff);
     state().statsCalls++;
+    callLock = outer;
 }
 
 #endif
