@@ -29,6 +29,7 @@
 #endif
 #include "knativesystem.h"
 #include "glcommon.h"
+#include "../d3d7/d3d7.h"
 #if defined(__EMSCRIPTEN__) && defined(BOXEDWINE_MULTI_THREADED)
 #include <SDL.h>
 #include <emscripten/html5_webgl.h>
@@ -2699,6 +2700,13 @@ static bool glCanRunOnCurrentThread(U32 index) {
 void callOpenGL(CPU* cpu, U32 index) {
 #ifdef BOXEDWINE_OPENGL
     //KNativeWindow::getNativeWindow()->preOpenGLCall(index);
+#ifdef BOXEDWINE_D3D7
+    // The native DirectDraw 7 / Direct3D 7 layer (source/d3d7) shares the int 0x99 entry.
+    if (d3d7IsIndex(index)) {
+        d3d7Call(cpu, index);
+        return;
+    }
+#endif
 #ifdef __EMSCRIPTEN__
     if (isUnsupportedEmscriptenGlIndex(index)) {
         EAX = 0;
