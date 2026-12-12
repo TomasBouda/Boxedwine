@@ -29,6 +29,7 @@
 #ifdef BOXEDWINE_D3D7
 #include <GLES3/gl3.h>
 #include <bitset>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -179,8 +180,14 @@ struct Surface : Object {
     std::map<std::string, std::vector<U8>> privateData;
     U32 memory = 0, memorySize = 0;     // guest memory, given out by Lock
     U32 locks = 0;
-    bool dirty = false;                 // the guest memory changed since the last upload
+    // Where the newest pixels are. At most one of the two is set: the guest memory changed
+    // since the last upload, or the GPU drew since the last read-back.
+    bool memoryDirty = false;
+    bool gpuDirty = false;
+    bool uploadedKeyed = false;         // the texture has the colour key as alpha 0
+    U32 level = 0, levels = 1;          // mip level of this surface; levels of the texture (top level)
     GLuint texture = 0, framebuffer = 0, depth = 0, boundDepth = 0;
+    GLint wrapS = 0, wrapT = 0, minFilter = 0, magFilter = 0;  // texture parameters last set
 
     bool isZ() const { return (caps & DDSCAPS_ZBUFFER) != 0; }
     U32 bytesPerPixel() const { return (format.bits + 7) / 8; }
@@ -228,6 +235,7 @@ struct Device : Object {
     U32 nextBlock = 1;
     StateBlock* recording = nullptr;
     bool inScene = false;
+    bool changed = true;           // the state changed since the last draw
     U32 draws = 0;
 };
 
@@ -235,6 +243,7 @@ struct VertexBuffer : Object {
     U32 caps = 0, fvf = 0, count = 0, stride = 0;
     U32 memory = 0, size = 0;
     bool dirty = false;
+    GLuint buffer = 0;
 };
 
 struct Chunk {
@@ -254,6 +263,14 @@ struct State {
     U32 glThread = 0;
     U32 glContext = 0;
     XWindowPtr window;
+    // GL objects of things released on another thread, deleted on the GL thread.
+    std::vector<GLuint> deadTextures, deadFramebuffers, deadRenderbuffers, deadBuffers;
+    GLuint program = 0, blitProgram = 0, streamVertices = 0, streamIndices = 0, dummyTexture = 0;
+    bool programFailed = false;
+    Device* appliedDevice = nullptr;  // whose state the GL state and uniforms hold
+    U32 appliedFvf = 0;
+    std::vector<U8> staging;
+    std::vector<U32> pixels;
 };
 
 State& state() {
@@ -426,20 +443,16 @@ U32 interfaceOf(U32 iface) {
 
 void releaseGL(Surface* surface) {
     State& s = state();
-    // TODO: GL objects of surfaces released on another thread than the GL thread leak.
-    if (!s.glContext) {
-        return;
-    }
     if (surface->framebuffer) {
-        glDeleteFramebuffers(1, &surface->framebuffer);
+        s.deadFramebuffers.push_back(surface->framebuffer);
     }
     if (surface->texture) {
-        glDeleteTextures(1, &surface->texture);
+        s.deadTextures.push_back(surface->texture);
     }
     if (surface->depth) {
-        glDeleteRenderbuffers(1, &surface->depth);
+        s.deadRenderbuffers.push_back(surface->depth);
     }
-    surface->framebuffer = surface->texture = surface->depth = 0;
+    surface->framebuffer = surface->texture = surface->depth = surface->boundDepth = 0;
 }
 
 void destroy(Object* object);
@@ -486,6 +499,9 @@ void destroy(Object* object) {
         }
     } else if (VertexBuffer* vb = dynamic_cast<VertexBuffer*>(object)) {
         guestFree(vb->memory, vb->size);
+        if (vb->buffer) {
+            s.deadBuffers.push_back(vb->buffer);
+        }
     } else if (Device* device = dynamic_cast<Device*>(object)) {
         for (auto& b : device->blocks) {
             delete b.second;
@@ -507,8 +523,27 @@ bool ensureGL(CPU* cpu, DDraw* ddraw) {
     KThread* thread = cpu->thread;
     if (s.glContext) {
         if (s.glThread != thread->id) {
-            klog_fmt("d3d7: GL call from thread %d, the context belongs to thread %d", thread->id, s.glThread);
+            static int reports = 0;
+            if (reports++ < 10) {
+                klog_fmt("d3d7: GL call from thread %d, the context belongs to thread %d", thread->id, s.glThread);
+            }
             return false;
+        }
+        if (!s.deadTextures.empty()) {
+            glDeleteTextures((GLsizei)s.deadTextures.size(), s.deadTextures.data());
+            s.deadTextures.clear();
+        }
+        if (!s.deadFramebuffers.empty()) {
+            glDeleteFramebuffers((GLsizei)s.deadFramebuffers.size(), s.deadFramebuffers.data());
+            s.deadFramebuffers.clear();
+        }
+        if (!s.deadRenderbuffers.empty()) {
+            glDeleteRenderbuffers((GLsizei)s.deadRenderbuffers.size(), s.deadRenderbuffers.data());
+            s.deadRenderbuffers.clear();
+        }
+        if (!s.deadBuffers.empty()) {
+            glDeleteBuffers((GLsizei)s.deadBuffers.size(), s.deadBuffers.data());
+            s.deadBuffers.clear();
         }
         return true;
     }
@@ -574,17 +609,223 @@ bool ensureDepth(Surface* z) {
     return true;
 }
 
-// Binds the surface as GL_FRAMEBUFFER with its attached z-buffer.
-bool bindTarget(Surface* surface) {
+float channel(U32 colour, U32 mask) {
+    if (!mask) {
+        return 1.0f;
+    }
+    U32 shift = 0;
+    while (!(mask & (1u << shift))) {
+        shift++;
+    }
+    return (float)((colour & mask) >> shift) / (float)(mask >> shift);
+}
+
+// Surfaces whose newest pixels normally live on the GPU: what Direct3D draws into.
+bool isGpuSurface(const Surface* s) {
+    return !s->isZ() && (s->framebuffer || (s->caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER |
+                                                         DDSCAPS_FLIP | DDSCAPS_3DDEVICE)));
+}
+
+// The surface that owns the GL texture: the top of a mip chain.
+Surface* topLevel(Surface* s) {
+    return (s->caps2 & DDSCAPS2_MIPMAPSUBLEVEL) && s->owner ? s->owner : s;
+}
+
+bool surfaceMemory(CPU* cpu, Surface* surface, U32* result);
+
+// Pixel conversion between a DirectDraw pixel format and RGBA8 (R in the low byte).
+struct Converter {
+    U32 mask[4], shift[4], max[4];
+    U32 bytes;
+    bool bgra;  // 32-bit A8R8G8B8 or X8R8G8B8
+
+    explicit Converter(const PixelFormat& f) {
+        U32 masks[4] = {f.r, f.g, f.b, (f.flags & DDPF_ALPHAPIXELS) || f.a ? f.a : 0};
+        for (int i = 0; i < 4; i++) {
+            mask[i] = masks[i];
+            shift[i] = 0;
+            if (mask[i]) {
+                while (!(mask[i] & (1u << shift[i]))) {
+                    shift[i]++;
+                }
+            }
+            max[i] = mask[i] >> shift[i];
+        }
+        bytes = (f.bits + 7) / 8;
+        bgra = bytes == 4 && f.r == 0xff0000 && f.g == 0xff00 && f.b == 0xff && (!mask[3] || mask[3] == 0xff000000);
+    }
+    U32 toRGBA(U32 p) const {
+        if (bgra) {
+            return ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff) | (mask[3] ? (p & 0xff000000) : 0xff000000);
+        }
+        U32 out = 0;
+        for (int i = 0; i < 4; i++) {
+            U32 v = max[i] ? ((p & mask[i]) >> shift[i]) * 255 / max[i] : (i == 3 ? 255 : 0);
+            out |= v << (8 * i);
+        }
+        return out;
+    }
+    U32 fromRGBA(U32 rgba) const {
+        if (bgra) {
+            return ((rgba & 0xff) << 16) | (rgba & 0xff00) | ((rgba >> 16) & 0xff) | (rgba & 0xff000000);
+        }
+        U32 out = 0;
+        for (int i = 0; i < 4; i++) {
+            if (max[i]) {
+                U32 v = (rgba >> (8 * i)) & 0xff;
+                out |= ((v * max[i] + 127) / 255) << shift[i];
+            }
+        }
+        return out;
+    }
+};
+
+void ensureTexture(Surface* top) {
+    if (top->texture) {
+        return;
+    }
+    glGenTextures(1, &top->texture);
+    glBindTexture(GL_TEXTURE_2D, top->texture);
+    glTexStorage2D(GL_TEXTURE_2D, top->levels, GL_RGBA8, top->width, top->height);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, top->levels - 1);
+    top->wrapS = top->wrapT = top->minFilter = top->magFilter = 0;
+}
+
+// Sets the sampling parameters of the bound texture of a top-level surface when they change.
+void setSampler(Surface* top, GLint wrapS, GLint wrapT, GLint minFilter, GLint magFilter) {
+    if (top->wrapS != wrapS) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
+        top->wrapS = wrapS;
+    }
+    if (top->wrapT != wrapT) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
+        top->wrapT = wrapT;
+    }
+    if (top->minFilter != minFilter) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
+        top->minFilter = minFilter;
+    }
+    if (top->magFilter != magFilter) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
+        top->magFilter = magFilter;
+    }
+}
+
+// Copies the guest memory of one level into the texture, the colour key as alpha 0 if asked.
+void upload(CPU* cpu, Surface* top, Surface* level, bool keyed) {
+    State& s = state();
+    U32 w = level->width, h = level->height, bpp = level->bytesPerPixel();
+    Converter conv(level->format);
+    const Surface* keySource = level->hasSrcKey ? level : top;
+    U32 keyLow = keySource->srcKey[0], keyHigh = keySource->srcKey[1];
+    U32 valueMask = bpp >= 4 ? 0xffffffff : (1u << (bpp * 8)) - 1;
+    keyLow &= valueMask;
+    keyHigh &= valueMask;
+    s.pixels.resize(w * h);
+    s.staging.resize(w * bpp + 4);
+    for (U32 y = 0; y < h; y++) {
+        cpu->memory->memcpy(s.staging.data(), level->memory + y * level->pitch, w * bpp);
+        U32* out = &s.pixels[y * w];
+        const U8* in = s.staging.data();
+        for (U32 x = 0; x < w; x++, in += bpp) {
+            U32 p = 0;
+            memcpy(&p, in, bpp);
+            U32 rgba = conv.toRGBA(p);
+            if (keyed && p >= keyLow && p <= keyHigh) {
+                rgba &= 0x00ffffff;
+            }
+            out[x] = rgba;
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D, top->texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, level->level, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, s.pixels.data());
+}
+
+// Brings the texture of a surface and its mip levels up to date with guest memory and returns
+// it, bound to the active unit. GL thread only.
+GLuint syncToGpu(CPU* cpu, Surface* surface, bool keyed) {
+    Surface* top = topLevel(surface);
+    ensureTexture(top);
+    bool key = keyed && top->hasSrcKey;
+    bool bound = false;
+    auto sync = [&](Surface* level) {
+        if (level->memory && !level->gpuDirty && (level->memoryDirty || level->uploadedKeyed != key)) {
+            upload(cpu, top, level, key);
+            level->memoryDirty = false;
+            level->uploadedKeyed = key;
+            bound = true;
+        }
+    };
+    sync(top);
+    for (Surface* level : top->owned) {
+        if (level->caps2 & DDSCAPS2_MIPMAPSUBLEVEL) {
+            sync(level);
+        }
+    }
+    if (!bound) {
+        glBindTexture(GL_TEXTURE_2D, top->texture);
+    }
+    return top->texture;
+}
+
+// Copies what the GPU drew into the guest memory of the surface. GL thread only.
+void readBack(CPU* cpu, Surface* surface) {
+    State& s = state();
+    U32 w = surface->width, h = surface->height, bpp = surface->bytesPerPixel();
+    s.pixels.resize(w * h);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, surface->framebuffer);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, s.pixels.data());
+    Converter conv(surface->format);
+    s.staging.resize(w * bpp + 4);
+    for (U32 y = 0; y < h; y++) {
+        const U32* in = &s.pixels[y * w];
+        U8* out = s.staging.data();
+        for (U32 x = 0; x < w; x++, out += bpp) {
+            U32 p = conv.fromRGBA(in[x]);
+            memcpy(out, &p, bpp);
+        }
+        cpu->memory->memcpy(surface->memory + y * surface->pitch, s.staging.data(), w * bpp);
+    }
+}
+
+// Brings guest memory up to date with what the GPU drew. False: EAX is in *result.
+bool syncToMemory(CPU* cpu, Surface* surface, U32* result) {
+    if (!surfaceMemory(cpu, surface, result)) {
+        return false;
+    }
+    if (surface->gpuDirty) {
+        if (surface->framebuffer && ensureGL(cpu, surface->ddraw)) {
+            readBack(cpu, surface);
+        } else {
+            static int reports = 0;
+            if (reports++ < 10) {
+                klog_fmt("d3d7: cannot read back a %dx%d surface on thread %d", surface->width, surface->height,
+                         cpu->thread->id);
+            }
+        }
+        surface->gpuDirty = false;
+    }
+    return true;
+}
+
+// Binds the surface as GL_FRAMEBUFFER with its attached z-buffer, its guest memory uploaded first.
+bool bindTarget(CPU* cpu, Surface* surface) {
+    syncToGpu(cpu, surface, false);
     if (!surface->framebuffer) {
-        glGenTextures(1, &surface->texture);
-        glBindTexture(GL_TEXTURE_2D, surface->texture);
-        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, surface->width, surface->height);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glGenFramebuffers(1, &surface->framebuffer);
         glBindFramebuffer(GL_FRAMEBUFFER, surface->framebuffer);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, surface->texture, 0);
+        surface->boundDepth = 0;
+        if (!surface->format.a && !surface->memory) {
+            // No alpha channel: what blending reads as the destination alpha is 1.
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            state().appliedDevice = nullptr;
+        }
     } else {
         glBindFramebuffer(GL_FRAMEBUFFER, surface->framebuffer);
     }
@@ -611,15 +852,420 @@ bool bindTarget(Surface* surface) {
     return true;
 }
 
-float channel(U32 colour, U32 mask) {
-    if (!mask) {
-        return 1.0f;
+// Shaders -------------------------------------------------------------------------------------
+
+// The fixed-function pipeline of Direct3D 7 as one shader driven by uniforms: pre-transformed
+// or transformed vertices, lights, vertex and table fog, two texture stages, alpha test.
+const char* vertexShader = R"(#version 300 es
+precision highp float;
+precision highp int;
+layout(location = 0) in vec4 a_pos;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec4 a_diffuse;
+layout(location = 3) in vec4 a_specular;
+layout(location = 4) in vec4 a_tex0;
+layout(location = 5) in vec4 a_tex1;
+uniform bool u_rhw;
+uniform vec2 u_rtSize;
+uniform vec2 u_vpSize;
+uniform mat4 u_wvp;
+uniform mat4 u_wv;
+uniform bool u_lighting;
+uniform bool u_hasDiffuse;
+uniform bool u_hasSpecular;
+uniform vec4 u_matDiffuse;
+uniform vec4 u_matAmbient;
+uniform vec4 u_matSpecular;
+uniform vec4 u_matEmissive;
+uniform float u_matPower;
+uniform ivec4 u_matSource;
+uniform vec4 u_ambient;
+uniform int u_lightCount;
+uniform int u_lightType[8];
+uniform vec4 u_lightDiffuse[8];
+uniform vec4 u_lightSpecular[8];
+uniform vec4 u_lightAmbient[8];
+uniform vec3 u_lightPosition[8];
+uniform vec3 u_lightDirection[8];
+uniform vec4 u_lightAtten[8];
+uniform vec3 u_lightSpot[8];
+uniform bool u_specularLight;
+uniform bool u_localViewer;
+uniform int u_fogMode;
+uniform vec3 u_fogParams;
+uniform bool u_rangeFog;
+out vec4 v_diffuse;
+out vec4 v_specular;
+out vec4 v_tex0;
+out vec4 v_tex1;
+out float v_fog;
+
+vec4 source(int which, vec4 material, vec4 diffuse, vec4 specular) {
+    if (which == 1 && u_hasDiffuse) return diffuse;
+    if (which == 2 && u_hasSpecular) return specular;
+    return material;
+}
+
+void main() {
+    vec4 diffuse = u_hasDiffuse ? a_diffuse.bgra : vec4(1.0);
+    vec4 specular = u_hasSpecular ? a_specular.bgra : vec4(0.0, 0.0, 0.0, 1.0);
+    float depth;
+    v_diffuse = diffuse;
+    v_specular = specular;
+    if (u_rhw) {
+        float w = a_pos.w != 0.0 ? 1.0 / a_pos.w : 1.0;
+        vec2 ndc = (a_pos.xy + 0.5) * 2.0 / u_rtSize - 1.0;
+        gl_Position = vec4(ndc * w, (a_pos.z * 2.0 - 1.0) * w, w);
+        depth = w;
+    } else {
+        vec4 p = vec4(a_pos.xyz, 1.0);
+        vec4 clip = u_wvp * p;
+        gl_Position = vec4(clip.x + clip.w / u_vpSize.x, -clip.y + clip.w / u_vpSize.y, 2.0 * clip.z - clip.w, clip.w);
+        vec3 eye = (u_wv * p).xyz;
+        depth = u_rangeFog ? length(eye) : abs(eye.z);
+        if (u_lighting) {
+            vec3 n = mat3(u_wv) * a_normal;
+            float len = length(n);
+            n = len > 0.0 ? n / len : n;
+            vec4 md = source(u_matSource.x, u_matDiffuse, diffuse, specular);
+            vec4 ma = source(u_matSource.y, u_matAmbient, diffuse, specular);
+            vec4 ms = source(u_matSource.z, u_matSpecular, diffuse, specular);
+            vec4 me = source(u_matSource.w, u_matEmissive, diffuse, specular);
+            vec3 ambient = u_ambient.rgb;
+            vec3 lit = vec3(0.0);
+            vec3 shine = vec3(0.0);
+            vec3 toEye = u_localViewer ? normalize(-eye) : vec3(0.0, 0.0, -1.0);
+            for (int i = 0; i < 8; i++) {
+                if (i >= u_lightCount) break;
+                vec3 l;
+                float att = 1.0;
+                if (u_lightType[i] == 3) {
+                    l = -u_lightDirection[i];
+                } else {
+                    vec3 d = u_lightPosition[i] - eye;
+                    float dist = length(d);
+                    l = d / max(dist, 1e-6);
+                    if (dist > u_lightAtten[i].x) continue;
+                    att = 1.0 / max(u_lightAtten[i].y + u_lightAtten[i].z * dist + u_lightAtten[i].w * dist * dist, 1e-6);
+                    if (u_lightType[i] == 2) {
+                        float rho = dot(-l, u_lightDirection[i]);
+                        vec3 spot = u_lightSpot[i];
+                        if (rho <= spot.y) att = 0.0;
+                        else if (rho < spot.x) att *= pow((rho - spot.y) / max(spot.x - spot.y, 1e-6), spot.z);
+                    }
+                }
+                ambient += u_lightAmbient[i].rgb * att;
+                float nl = max(dot(n, l), 0.0);
+                lit += u_lightDiffuse[i].rgb * nl * att;
+                if (u_specularLight && nl > 0.0) {
+                    vec3 h = normalize(l + toEye);
+                    shine += u_lightSpecular[i].rgb * pow(max(dot(n, h), 0.0), u_matPower) * att;
+                }
+            }
+            v_diffuse = clamp(vec4(me.rgb + ambient * ma.rgb + lit * md.rgb, md.a), 0.0, 1.0);
+            v_specular = clamp(vec4(shine * ms.rgb, specular.a), 0.0, 1.0);
+        }
     }
-    U32 shift = 0;
-    while (!(mask & (1u << shift))) {
-        shift++;
+    float fog = 1.0;
+    if (u_fogMode == 1) {
+        fog = specular.a;
+    } else if (u_fogMode == 2) {
+        fog = exp(-u_fogParams.z * depth);
+    } else if (u_fogMode == 3) {
+        float f = u_fogParams.z * depth;
+        fog = exp(-f * f);
+    } else if (u_fogMode == 4) {
+        fog = (u_fogParams.y - depth) / (u_fogParams.y - u_fogParams.x);
     }
-    return (float)((colour & mask) >> shift) / (float)(mask >> shift);
+    v_fog = clamp(fog, 0.0, 1.0);
+    v_tex0 = a_tex0;
+    v_tex1 = a_tex1;
+}
+)";
+
+const char* fragmentShader = R"(#version 300 es
+precision highp float;
+precision highp int;
+in vec4 v_diffuse;
+in vec4 v_specular;
+in vec4 v_tex0;
+in vec4 v_tex1;
+in float v_fog;
+uniform sampler2D u_tex0;
+uniform sampler2D u_tex1;
+uniform ivec4 u_color[2];
+uniform ivec4 u_alpha[2];
+uniform vec4 u_tfactor;
+uniform bool u_specularAdd;
+uniform bool u_fog;
+uniform vec3 u_fogColor;
+uniform int u_alphaFunc;
+uniform float u_alphaRef;
+uniform bool u_colorKey;
+out vec4 o_color;
+
+vec4 arg(int a, vec4 current, vec4 tex) {
+    vec4 v;
+    int sel = a & 15;
+    if (sel == 0) v = v_diffuse;
+    else if (sel == 1) v = current;
+    else if (sel == 2) v = tex;
+    else if (sel == 3) v = u_tfactor;
+    else if (sel == 4) v = v_specular;
+    else v = vec4(1.0);
+    if ((a & 16) != 0) v = vec4(1.0) - v;
+    if ((a & 32) != 0) v = vec4(v.a);
+    return v;
+}
+
+vec4 combine(int op, vec4 a1, vec4 a2, vec4 current, vec4 tex) {
+    switch (op) {
+    case 3: return a2;
+    case 4: return a1 * a2;
+    case 5: return a1 * a2 * 2.0;
+    case 6: return a1 * a2 * 4.0;
+    case 7: return a1 + a2;
+    case 8: return a1 + a2 - 0.5;
+    case 9: return (a1 + a2 - 0.5) * 2.0;
+    case 10: return a1 - a2;
+    case 11: return a1 + a2 - a1 * a2;
+    case 12: return mix(a2, a1, v_diffuse.a);
+    case 13: return mix(a2, a1, tex.a);
+    case 14: return mix(a2, a1, u_tfactor.a);
+    case 15: return a1 + a2 * (1.0 - tex.a);
+    case 16: return mix(a2, a1, current.a);
+    case 18: return vec4(a1.rgb + a1.a * a2.rgb, a1.a);
+    case 19: return vec4(a1.rgb * a2.rgb + a1.a, a1.a);
+    case 20: return vec4((1.0 - a1.a) * a2.rgb + a1.rgb, a1.a);
+    case 21: return vec4((1.0 - a1.rgb) * a2.rgb + a1.a, a1.a);
+    case 24: return vec4(clamp(4.0 * dot(a1.rgb - 0.5, a2.rgb - 0.5), 0.0, 1.0));
+    default: return a1;
+    }
+}
+
+vec4 stage(int i, vec4 current, vec4 tex) {
+    ivec4 c = u_color[i];
+    ivec4 a = u_alpha[i];
+    vec4 rgb = combine(c.x, arg(c.y, current, tex), arg(c.z, current, tex), current, tex);
+    float alpha;
+    if (c.x == 24) alpha = rgb.a;
+    else if (a.x == 1) alpha = current.a;
+    else alpha = combine(a.x, arg(a.y, current, tex), arg(a.z, current, tex), current, tex).a;
+    return clamp(vec4(rgb.rgb, alpha), 0.0, 1.0);
+}
+
+void main() {
+    vec4 current = v_diffuse;
+    if (u_color[0].x != 1) {
+        vec4 tex = texture(u_tex0, u_color[0].w == 0 ? v_tex0.xy : v_tex1.xy);
+        if (u_colorKey && tex.a < 0.5) discard;
+        current = stage(0, current, tex);
+        if (u_color[1].x != 1) {
+            vec4 tex1 = texture(u_tex1, u_color[1].w == 0 ? v_tex0.xy : v_tex1.xy);
+            current = stage(1, current, tex1);
+        }
+    }
+    if (u_specularAdd) current.rgb = min(current.rgb + v_specular.rgb, vec3(1.0));
+    if (u_fog) current.rgb = mix(u_fogColor, current.rgb, v_fog);
+    float a = current.a;
+    float r = u_alphaRef;
+    bool pass = true;
+    if (u_alphaFunc == 1) pass = false;
+    else if (u_alphaFunc == 2) pass = a < r;
+    else if (u_alphaFunc == 3) pass = abs(a - r) < 0.5 / 255.0;
+    else if (u_alphaFunc == 4) pass = a <= r;
+    else if (u_alphaFunc == 5) pass = a > r;
+    else if (u_alphaFunc == 6) pass = abs(a - r) >= 0.5 / 255.0;
+    else if (u_alphaFunc == 7) pass = a >= r;
+    if (!pass) discard;
+    o_color = current;
+}
+)";
+
+const char* blitVertexShader = R"(#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 4) in vec2 a_tex;
+out vec2 v_tex;
+void main() {
+    v_tex = a_tex;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+)";
+
+const char* blitFragmentShader = R"(#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform bool u_keyed;
+uniform float u_lod;
+in vec2 v_tex;
+out vec4 o_color;
+void main() {
+    vec4 c = textureLod(u_tex, v_tex, u_lod);
+    if (u_keyed && c.a < 0.5) discard;
+    o_color = c;
+}
+)";
+
+#define D3D7_UNIFORMS(X) \
+    X(u_rhw) X(u_rtSize) X(u_vpSize) X(u_wvp) X(u_wv) X(u_lighting) X(u_hasDiffuse) X(u_hasSpecular) \
+    X(u_matDiffuse) X(u_matAmbient) X(u_matSpecular) X(u_matEmissive) X(u_matPower) X(u_matSource) X(u_ambient) \
+    X(u_lightCount) X(u_lightType) X(u_lightDiffuse) X(u_lightSpecular) X(u_lightAmbient) X(u_lightPosition) \
+    X(u_lightDirection) X(u_lightAtten) X(u_lightSpot) X(u_specularLight) X(u_localViewer) X(u_fogMode) \
+    X(u_fogParams) X(u_rangeFog) X(u_tex0) X(u_tex1) X(u_color) X(u_alpha) X(u_tfactor) X(u_specularAdd) X(u_fog) \
+    X(u_fogColor) X(u_alphaFunc) X(u_alphaRef) X(u_colorKey)
+
+struct Locations {
+#define D3D7_LOCATION(name) GLint name = -1;
+    D3D7_UNIFORMS(D3D7_LOCATION)
+#undef D3D7_LOCATION
+    GLint blitTex = -1, blitKeyed = -1, blitLod = -1;
+};
+
+Locations loc;
+
+GLuint compileShader(GLenum type, const char* source) {
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = {};
+        glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
+        klog_fmt("d3d7: shader does not compile: %s", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+GLuint linkProgram(const char* vs, const char* fs) {
+    GLuint v = compileShader(GL_VERTEX_SHADER, vs);
+    GLuint f = compileShader(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) {
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, v);
+    glAttachShader(program, f);
+    glLinkProgram(program);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = {};
+        glGetProgramInfoLog(program, sizeof(log) - 1, nullptr, log);
+        klog_fmt("d3d7: shader does not link: %s", log);
+        glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
+bool ensurePrograms() {
+    State& s = state();
+    if (s.program) {
+        return true;
+    }
+    if (s.programFailed) {
+        return false;
+    }
+    s.program = linkProgram(vertexShader, fragmentShader);
+    s.blitProgram = linkProgram(blitVertexShader, blitFragmentShader);
+    if (!s.program || !s.blitProgram) {
+        s.programFailed = true;
+        s.program = 0;
+        return false;
+    }
+#define D3D7_LOCATION(name) loc.name = glGetUniformLocation(s.program, #name);
+    D3D7_UNIFORMS(D3D7_LOCATION)
+#undef D3D7_LOCATION
+    loc.blitTex = glGetUniformLocation(s.blitProgram, "u_tex");
+    loc.blitKeyed = glGetUniformLocation(s.blitProgram, "u_keyed");
+    loc.blitLod = glGetUniformLocation(s.blitProgram, "u_lod");
+    glUseProgram(s.program);
+    glUniform1i(loc.u_tex0, 0);
+    glUniform1i(loc.u_tex1, 1);
+    glUseProgram(s.blitProgram);
+    glUniform1i(loc.blitTex, 0);
+    glGenBuffers(1, &s.streamVertices);
+    glGenBuffers(1, &s.streamIndices);
+    glGenTextures(1, &s.dummyTexture);
+    glBindTexture(GL_TEXTURE_2D, s.dummyTexture);
+    const U32 black = 0xff000000;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &black);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    s.appliedDevice = nullptr;
+    klog("d3d7: shaders ready");
+    return true;
+}
+
+struct Rect {
+    S32 left, top, right, bottom;
+    S32 width() const { return right - left; }
+    S32 height() const { return bottom - top; }
+    bool empty() const { return right <= left || bottom <= top; }
+};
+
+Rect readRect(CPU* cpu, U32 address, const Surface* surface) {
+    if (!address) {
+        return {0, 0, (S32)surface->width, (S32)surface->height};
+    }
+    return {(S32)rd(cpu, address), (S32)rd(cpu, address + 4), (S32)rd(cpu, address + 8), (S32)rd(cpu, address + 12)};
+}
+
+// Copies a rectangle of one surface onto another on the GPU, stretched, with the source colour
+// key as transparency if asked.
+U32 gpuBlt(CPU* cpu, Surface* dst, const Rect& d, Surface* src, const Rect& r, bool keyed) {
+    State& s = state();
+    if (!ensureGL(cpu, dst->ddraw) || !ensurePrograms()) {
+        return DDERR_GENERIC;
+    }
+    if (topLevel(src) == dst) {
+        // TODO: copies within one surface.
+        return notImplemented(M_IDirectDrawSurface7_Blt, DD_OK);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    Surface* top = topLevel(src);
+    GLuint texture = syncToGpu(cpu, src, keyed);
+    if (!bindTarget(cpu, dst)) {
+        return DDERR_GENERIC;
+    }
+    glViewport(0, 0, dst->width, dst->height);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, dst->format.a ? GL_TRUE : GL_FALSE);
+    glUseProgram(s.blitProgram);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    bool stretch = d.width() != r.width() || d.height() != r.height();
+    GLint filter = stretch ? GL_LINEAR : GL_NEAREST;
+    setSampler(top, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE,
+               src->level ? (stretch ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST) : filter, filter);
+    glUniform1i(loc.blitKeyed, keyed && top->hasSrcKey ? 1 : 0);
+    glUniform1f(loc.blitLod, (float)src->level);
+    float w = (float)dst->width, h = (float)dst->height, sw = (float)src->width, sh = (float)src->height;
+    float x0 = d.left * 2 / w - 1, x1 = d.right * 2 / w - 1, y0 = d.top * 2 / h - 1, y1 = d.bottom * 2 / h - 1;
+    float u0 = r.left / sw, u1 = r.right / sw, v0 = r.top / sh, v1 = r.bottom / sh;
+    float quad[16] = {x0, y0, u0, v0, x1, y0, u1, v0, x0, y1, u0, v1, x1, y1, u1, v1};
+    glBindBuffer(GL_ARRAY_BUFFER, s.streamVertices);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STREAM_DRAW);
+    for (GLuint i = 0; i < 6; i++) {
+        glDisableVertexAttribArray(i);
+    }
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void*)0);
+    glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    dst->gpuDirty = true;
+    s.appliedDevice = nullptr;
+    return DD_OK;
 }
 
 // Surface descriptions ----------------------------------------------------------------------
@@ -846,6 +1492,12 @@ U32 createSurface(CPU* cpu, DDraw* ddraw, U32 iface, U32 desc, U32 out) {
     for (U32 i = 0; i + 1 < chain.size(); i++) {
         chain[i]->attachments.push_back(chain[i + 1]);
     }
+    if (mips) {
+        chain[0]->levels = (U32)chain.size();
+        for (U32 i = 0; i < chain.size(); i++) {
+            chain[i]->level = i;
+        }
+    }
     if (flip && chain.size() > 1) {
         chain.back()->attachments.push_back(chain[0]);
     }
@@ -969,12 +1621,13 @@ U32 lock(CPU* cpu, Surface* surface, U32 iface, U32 rect, U32 desc, U32 flags) {
         return DDERR_INVALIDPARAMS;
     }
     U32 result;
-    if (!surfaceMemory(cpu, surface, &result)) {
+    if (surface->isZ()) {
+        // TODO: the depth values; the game does not read them.
+        if (!surfaceMemory(cpu, surface, &result)) {
+            return result;
+        }
+    } else if (!syncToMemory(cpu, surface, &result)) {
         return result;
-    }
-    if (surface->framebuffer && !surface->isZ()) {
-        // TODO: read back what the GPU drew (the game does this twice, for the back buffer).
-        notImplemented(M_IDirectDrawSurface7_Lock, DD_OK);
     }
     U32 offset = 0;
     if (rect) {
@@ -984,85 +1637,75 @@ U32 lock(CPU* cpu, Surface* surface, U32 iface, U32 rect, U32 desc, U32 flags) {
     wd(cpu, desc + SD_FLAGS, rd(cpu, desc + SD_FLAGS) | DDSD_LPSURFACE);
     wd(cpu, desc + SD_SURFACE, surface->memory + offset);
     surface->locks++;
-    if (!(flags & DDLOCK_READONLY)) {
-        surface->dirty = true;
+    if (!(flags & DDLOCK_READONLY) && !surface->isZ()) {
+        surface->memoryDirty = true;
     }
     return DD_OK;
 }
 
 U32 colorFill(CPU* cpu, Surface* target, U32 rect, U32 colour) {
-    S32 left = 0, top = 0, right = target->width, bottom = target->height;
-    if (rect) {
-        left = (S32)rd(cpu, rect);
-        top = (S32)rd(cpu, rect + 4);
-        right = (S32)rd(cpu, rect + 8);
-        bottom = (S32)rd(cpu, rect + 12);
-    }
-    left = std::max(left, 0);
-    top = std::max(top, 0);
-    right = std::min(right, (S32)target->width);
-    bottom = std::min(bottom, (S32)target->height);
-    if (right <= left || bottom <= top) {
+    Rect r = readRect(cpu, rect, target);
+    r.left = std::max(r.left, 0);
+    r.top = std::max(r.top, 0);
+    r.right = std::min(r.right, (S32)target->width);
+    r.bottom = std::min(r.bottom, (S32)target->height);
+    if (r.empty()) {
         return DD_OK;
     }
-    if (target->framebuffer || (target->caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_BACKBUFFER | DDSCAPS_3DDEVICE))) {
-        if (!ensureGL(cpu, target->ddraw) || !bindTarget(target)) {
+    if (isGpuSurface(target)) {
+        if (!ensureGL(cpu, target->ddraw) || !bindTarget(cpu, target)) {
             return DDERR_GENERIC;
         }
         glEnable(GL_SCISSOR_TEST);
-        glScissor(left, top, right - left, bottom - top);
+        glScissor(r.left, r.top, r.width(), r.height());
         const PixelFormat& f = target->format;
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(channel(colour, f.r), channel(colour, f.g), channel(colour, f.b), f.a ? channel(colour, f.a) : 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         glDisable(GL_SCISSOR_TEST);
+        target->gpuDirty = true;
+        state().appliedDevice = nullptr;
         return DD_OK;
     }
     U32 result;
-    if (!surfaceMemory(cpu, target, &result)) {
+    if (!syncToMemory(cpu, target, &result)) {
         return result;
     }
     U32 bpp = target->bytesPerPixel();
-    for (S32 y = top; y < bottom; y++) {
-        U32 row = target->memory + y * target->pitch + left * bpp;
-        for (S32 x = left; x < right; x++, row += bpp) {
-            if (bpp == 4) {
-                wd(cpu, row, colour);
-            } else if (bpp == 2) {
-                cpu->memory->writew(row, (U16)colour);
-            } else {
-                cpu->memory->writeb(row, (U8)colour);
-                if (bpp == 3) {
-                    cpu->memory->writew(row + 1, (U16)(colour >> 8));
-                }
-            }
-        }
+    std::vector<U8> row(r.width() * bpp);
+    for (S32 x = 0; x < r.width(); x++) {
+        memcpy(&row[x * bpp], &colour, bpp);
     }
-    target->dirty = true;
+    for (S32 y = r.top; y < r.bottom; y++) {
+        cpu->memory->memcpy(target->memory + y * target->pitch + r.left * bpp, row.data(), (U32)row.size());
+    }
+    target->memoryDirty = true;
     return DD_OK;
 }
 
-// Copies between surfaces in guest memory, the same pixel size, scaled with nearest pixels.
+// Blt without a fill: on the GPU when the destination is drawn by Direct3D, else in guest
+// memory (the same pixel size, stretched with the nearest pixels).
 U32 copyBlt(CPU* cpu, Surface* dst, U32 dstRect, Surface* src, U32 srcRect, U32 flags, U32 fx) {
-    if (dst->framebuffer || src->framebuffer || dst->bytesPerPixel() != src->bytesPerPixel()) {
-        // TODO: copies to or from what the GPU draws, and between pixel formats.
-        notImplemented(M_IDirectDrawSurface7_Blt);
-        return DD_OK;
-    }
-    U32 result;
-    if (!surfaceMemory(cpu, dst, &result) || !surfaceMemory(cpu, src, &result)) {
-        return result;
-    }
-    S32 dl = 0, dt = 0, dr = dst->width, db = dst->height, sl = 0, st = 0, sr = src->width, sb = src->height;
-    if (dstRect) {
-        dl = rd(cpu, dstRect); dt = rd(cpu, dstRect + 4); dr = rd(cpu, dstRect + 8); db = rd(cpu, dstRect + 12);
-    }
-    if (srcRect) {
-        sl = rd(cpu, srcRect); st = rd(cpu, srcRect + 4); sr = rd(cpu, srcRect + 8); sb = rd(cpu, srcRect + 12);
-    }
-    if (dr <= dl || db <= dt || sr <= sl || sb <= st) {
+    Rect d = readRect(cpu, dstRect, dst), r = readRect(cpu, srcRect, src);
+    if (d.empty() || r.empty()) {
         return DD_OK;
     }
     bool keyed = (flags & (DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE)) != 0;
+    if (isGpuSurface(dst)) {
+        if (flags & DDBLT_KEYSRCOVERRIDE) {
+            // TODO: a key given with the call; the game sets keys on its surfaces.
+            notImplemented(M_IDirectDrawSurface7_Blt, DD_OK);
+        }
+        return gpuBlt(cpu, dst, d, src, r, keyed);
+    }
+    if (dst->bytesPerPixel() != src->bytesPerPixel()) {
+        // TODO: conversions between pixel formats.
+        return notImplemented(M_IDirectDrawSurface7_Blt, DD_OK);
+    }
+    U32 result;
+    if (!syncToMemory(cpu, src, &result) || !syncToMemory(cpu, dst, &result)) {
+        return result;
+    }
     U32 keyLow = 0, keyHigh = 0;
     if (flags & DDBLT_KEYSRCOVERRIDE) {
         keyLow = rd(cpu, fx + FX_CKSRC);
@@ -1074,19 +1717,32 @@ U32 copyBlt(CPU* cpu, Surface* dst, U32 dstRect, Surface* src, U32 srcRect, U32 
     }
     U32 bpp = dst->bytesPerPixel();
     U32 mask = bpp == 4 ? 0xffffffff : (1u << (bpp * 8)) - 1;
-    std::vector<U8> srcRow((sr - sl) * bpp), dstRow((dr - dl) * bpp);
-    for (S32 y = dt; y < db; y++) {
+    // Clip the source rectangle to the source and the destination rows and columns to the destination.
+    r.right = std::min(r.right, (S32)src->width);
+    r.bottom = std::min(r.bottom, (S32)src->height);
+    r.left = std::max(r.left, 0);
+    r.top = std::max(r.top, 0);
+    if (r.empty()) {
+        return DD_OK;
+    }
+    std::vector<U8> srcRow(r.width() * bpp), dstRow(d.width() * bpp);
+    S32 x0 = std::max(0, -d.left), x1 = std::min(d.width(), (S32)dst->width - d.left);
+    if (x1 <= x0) {
+        return DD_OK;
+    }
+    for (S32 y = d.top; y < d.bottom; y++) {
         if (y < 0 || y >= (S32)dst->height) {
             continue;
         }
-        S32 sy = st + (S32)((long long)(y - dt) * (sb - st) / (db - dt));
-        cpu->memory->memcpy(srcRow.data(), src->memory + sy * src->pitch + sl * bpp, (U32)srcRow.size());
-        U32 dstAddress = dst->memory + y * dst->pitch + dl * bpp;
+        S32 sy = r.top + (S32)((long long)(y - d.top) * r.height() / d.height());
+        cpu->memory->memcpy(srcRow.data(), src->memory + sy * src->pitch + r.left * bpp, (U32)srcRow.size());
+        U32 dstAddress = dst->memory + y * dst->pitch + (d.left + x0) * bpp;
+        U32 length = (x1 - x0) * bpp;
         if (keyed) {
-            cpu->memory->memcpy(dstRow.data(), dstAddress, (U32)dstRow.size());
+            cpu->memory->memcpy(&dstRow[x0 * bpp], dstAddress, length);
         }
-        for (S32 x = 0; x < dr - dl; x++) {
-            S32 sx = (S32)((long long)x * (sr - sl) / (dr - dl));
+        for (S32 x = x0; x < x1; x++) {
+            S32 sx = (S32)((long long)x * r.width() / d.width());
             U32 pixel = 0;
             memcpy(&pixel, &srcRow[sx * bpp], bpp);
             if (keyed && (pixel & mask) >= (keyLow & mask) && (pixel & mask) <= (keyHigh & mask)) {
@@ -1094,25 +1750,57 @@ U32 copyBlt(CPU* cpu, Surface* dst, U32 dstRect, Surface* src, U32 srcRect, U32 
             }
             memcpy(&dstRow[x * bpp], &pixel, bpp);
         }
-        cpu->memory->memcpy(dstAddress, dstRow.data(), (U32)dstRow.size());
+        cpu->memory->memcpy(dstAddress, &dstRow[x0 * bpp], length);
     }
-    dst->dirty = true;
+    dst->memoryDirty = true;
     return DD_OK;
 }
 
+// Swaps what two surfaces hold, as Flip does with the buffers of a flip chain.
+void swapContents(Surface* a, Surface* b) {
+    std::swap(a->texture, b->texture);
+    std::swap(a->framebuffer, b->framebuffer);
+    std::swap(a->boundDepth, b->boundDepth);
+    std::swap(a->memory, b->memory);
+    std::swap(a->memorySize, b->memorySize);
+    std::swap(a->memoryDirty, b->memoryDirty);
+    std::swap(a->gpuDirty, b->gpuDirty);
+    std::swap(a->uploadedKeyed, b->uploadedKeyed);
+    std::swap(a->wrapS, b->wrapS);
+    std::swap(a->wrapT, b->wrapT);
+    std::swap(a->minFilter, b->minFilter);
+    std::swap(a->magFilter, b->magFilter);
+}
+
+// The back buffer becomes the front buffer and is shown; the old front buffer becomes the
+// last back buffer.
 U32 flip(CPU* cpu, Surface* primary) {
-    Surface* back = primary->attachments.empty() ? nullptr : primary->attachments[0];
-    if (!back || !(primary->caps & DDSCAPS_FLIP)) {
+    if (!(primary->caps & DDSCAPS_FLIP) || primary->owner) {
+        return DDERR_NOTFLIPPABLE;
+    }
+    std::vector<Surface*> chain{primary};
+    for (Surface* s : primary->owned) {
+        if (s->caps & DDSCAPS_FLIP) {
+            chain.push_back(s);
+        }
+    }
+    if (chain.size() < 2) {
         return DDERR_NOTFLIPPABLE;
     }
     State& s = state();
-    if (!ensureGL(cpu, primary->ddraw) || !bindTarget(back)) {
+    if (!ensureGL(cpu, primary->ddraw)) {
+        return DDERR_GENERIC;
+    }
+    for (U32 i = 0; i + 1 < chain.size(); i++) {
+        swapContents(chain[i], chain[i + 1]);
+    }
+    if (!bindTarget(cpu, primary)) {
         return DDERR_GENERIC;
     }
     S32 width = s.window->width(), height = s.window->height();
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, back->framebuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, primary->framebuffer);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glBlitFramebuffer(0, 0, back->width, back->height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBlitFramebuffer(0, 0, primary->width, primary->height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     KNativeSystem::getOpenGL()->glSwapBuffers(cpu->thread, s.window);
     return DD_OK;
@@ -1224,7 +1912,9 @@ U32 surfaceCall(CPU* cpu, U32 id, U32 canon) {
             value[0] = rd(cpu, key);
             value[1] = rd(cpu, key + 4);
         }
-        surface->dirty = true;
+        if (surface->memory && !surface->gpuDirty) {
+            surface->memoryDirty = true;  // the key goes into the texture as alpha
+        }
         return DD_OK;
     }
     case M_IDirectDrawSurface7_GetColorKey: {
@@ -1528,13 +2218,13 @@ void multiply(float* out, const float* a, const float* b) {
 
 U32 clear(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour, U32 zBits, U32 stencil) {
     Surface* rt = device->target;
-    if (!ensureGL(cpu, device->ddraw) || !bindTarget(rt)) {
+    if (!ensureGL(cpu, device->ddraw) || !bindTarget(cpu, rt)) {
         return DDERR_GENERIC;
     }
     GLbitfield mask = 0;
     if (flags & D3DCLEAR_TARGET) {
         glClearColor(((colour >> 16) & 0xff) / 255.0f, ((colour >> 8) & 0xff) / 255.0f, (colour & 0xff) / 255.0f,
-                     ((colour >> 24) & 0xff) / 255.0f);
+                     rt->format.a ? ((colour >> 24) & 0xff) / 255.0f : 1.0f);
         mask |= GL_COLOR_BUFFER_BIT;
     }
     if ((flags & D3DCLEAR_ZBUFFER) && rt->boundDepth) {
@@ -1562,11 +2252,460 @@ U32 clear(CPU* cpu, Device* device, U32 count, U32 rects, U32 flags, U32 colour,
         for (U32 i = 0; i < count; i++) {
             U32 r = rects + 16 * i;
             S32 x1 = rd(cpu, r), y1 = rd(cpu, r + 4), x2 = rd(cpu, r + 8), y2 = rd(cpu, r + 12);
-            glScissor(x1, y1, x2 - x1, y2 - y1);
-            glClear(mask);
+            if (x2 > x1 && y2 > y1) {
+                glScissor(x1, y1, x2 - x1, y2 - y1);
+                glClear(mask);
+            }
         }
     }
     glDisable(GL_SCISSOR_TEST);
+    if (flags & D3DCLEAR_TARGET) {
+        rt->gpuDirty = true;
+    }
+    state().appliedDevice = nullptr;
+    return DD_OK;
+}
+
+// Drawing ---------------------------------------------------------------------------------------
+
+struct VertexLayout {
+    U32 stride = 0;
+    bool rhw = false;
+    S32 position = 0, normal = -1, diffuse = -1, specular = -1;
+    S32 tex[2] = {-1, -1};
+    S32 texSize[2] = {2, 2};
+};
+
+VertexLayout layoutOf(U32 fvf) {
+    VertexLayout l;
+    U32 offset = 0;
+    switch (fvf & 0xe) {
+    case 0x2:
+        offset = 12;
+        break;
+    case 0x4:
+        l.rhw = true;
+        offset = 16;
+        break;
+    default:
+        // XYZB1..XYZB5: the blend weights are skipped (vertex blending is not supported).
+        offset = 12 + 4 * (((fvf & 0xe) - 4) / 2);
+        break;
+    }
+    if (fvf & 0x10) {
+        l.normal = offset;
+        offset += 12;
+    }
+    if (fvf & 0x20) {
+        offset += 4;
+    }
+    if (fvf & 0x40) {
+        l.diffuse = offset;
+        offset += 4;
+    }
+    if (fvf & 0x80) {
+        l.specular = offset;
+        offset += 4;
+    }
+    U32 textures = (fvf >> 8) & 0xf;
+    for (U32 i = 0; i < textures; i++) {
+        static const S32 floats[4] = {2, 3, 4, 1};
+        S32 size = floats[(fvf >> (16 + 2 * i)) & 3];
+        if (i < 2) {
+            l.tex[i] = offset;
+            l.texSize[i] = size;
+        }
+        offset += 4 * size;
+    }
+    l.stride = offset;
+    return l;
+}
+
+inline float asFloat(U32 bits) {
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+void colourOf(U32 c, float* out) {
+    out[0] = ((c >> 16) & 0xff) / 255.0f;
+    out[1] = ((c >> 8) & 0xff) / 255.0f;
+    out[2] = (c & 0xff) / 255.0f;
+    out[3] = ((c >> 24) & 0xff) / 255.0f;
+}
+
+GLenum compareFunc(U32 cmp) {
+    return cmp >= 1 && cmp <= 8 ? GL_NEVER + (cmp - 1) : GL_ALWAYS;
+}
+
+GLenum blendFactor(U32 b) {
+    switch (b) {
+    case 1: return GL_ZERO;
+    case 2: return GL_ONE;
+    case 3: return GL_SRC_COLOR;
+    case 4: return GL_ONE_MINUS_SRC_COLOR;
+    case 5: return GL_SRC_ALPHA;
+    case 6: return GL_ONE_MINUS_SRC_ALPHA;
+    case 7: return GL_DST_ALPHA;
+    case 8: return GL_ONE_MINUS_DST_ALPHA;
+    case 9: return GL_DST_COLOR;
+    case 10: return GL_ONE_MINUS_DST_COLOR;
+    case 11: return GL_SRC_ALPHA_SATURATE;
+    default: return GL_ONE;
+    }
+}
+
+GLint wrapMode(U32 address) {
+    switch (address) {
+    case 2: return GL_MIRRORED_REPEAT;
+    case 3:
+    case 4: return GL_CLAMP_TO_EDGE;  // TODO: border colour
+    default: return GL_REPEAT;
+    }
+}
+
+GLint minFilterOf(U32 min, U32 mip, bool hasMips) {
+    bool linear = min >= 2;
+    if (!hasMips || mip <= 1) {
+        return linear ? GL_LINEAR : GL_NEAREST;
+    }
+    if (mip == 2) {
+        return linear ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+    }
+    return linear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
+}
+
+// Binds the texture of a stage to its texture unit; the dummy texture when there is none.
+Surface* bindStage(CPU* cpu, Device* device, U32 stage, bool keyed) {
+    State& s = state();
+    glActiveTexture(GL_TEXTURE0 + stage);
+    Surface* texture = lookup<Surface>(device->state.textures[stage]);
+    if (!texture || topLevel(texture) == device->target || texture->isZ()) {
+        glBindTexture(GL_TEXTURE_2D, s.dummyTexture);
+        return nullptr;
+    }
+    Surface* top = topLevel(texture);
+    syncToGpu(cpu, top, keyed);
+    const U32* tss = device->state.tss[stage];
+    setSampler(top, wrapMode(tss[13]), wrapMode(tss[14]), minFilterOf(tss[17], tss[18], top->levels > 1),
+               tss[16] >= 2 ? GL_LINEAR : GL_NEAREST);
+    return top;
+}
+
+// A texture argument of a stage without a texture makes Wine use the current colour instead.
+bool invalidOp(U32 op, U32 arg1, U32 arg2) {
+    if (op == 1) {
+        return false;
+    }
+    if ((arg1 & 0xf) == 2 && op != 3) {
+        return true;
+    }
+    if ((arg2 & 0xf) == 2 && op != 2) {
+        return true;
+    }
+    return false;
+}
+
+void transformVector(const float* m, const float* v, float* out, bool point) {
+    for (int j = 0; j < 3; j++) {
+        out[j] = v[0] * m[j] + v[1] * m[4 + j] + v[2] * m[8 + j] + (point ? m[12 + j] : 0.0f);
+    }
+}
+
+void applyLights(const DeviceState& st) {
+    const float* view = st.transforms[2];
+    GLint types[8] = {};
+    float diffuse[32] = {}, specular[32] = {}, ambient[32] = {}, atten[32] = {};
+    float position[24] = {}, direction[24] = {}, spot[24] = {};
+    int count = 0;
+    for (const auto& entry : st.lights) {
+        const Light& light = entry.second;
+        if (!light.set || !light.enabled) {
+            continue;
+        }
+        if (count == 8) {
+            break;
+        }
+        float d[26];
+        memcpy(d, light.data, sizeof(d));
+        types[count] = (GLint)light.data[0];
+        memcpy(&diffuse[count * 4], &d[1], 16);
+        memcpy(&specular[count * 4], &d[5], 16);
+        memcpy(&ambient[count * 4], &d[9], 16);
+        transformVector(view, &d[13], &position[count * 3], true);
+        float dir[3];
+        transformVector(view, &d[16], dir, false);
+        float length = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        for (int j = 0; j < 3; j++) {
+            direction[count * 3 + j] = length > 0 ? dir[j] / length : 0.0f;
+        }
+        float a0 = d[21], a1 = d[22], a2 = d[23];
+        if (a0 == 0 && a1 == 0 && a2 == 0) {
+            a0 = 1;
+        }
+        atten[count * 4] = d[19] > 0 ? d[19] : 3.0e38f;
+        atten[count * 4 + 1] = a0;
+        atten[count * 4 + 2] = a1;
+        atten[count * 4 + 3] = a2;
+        spot[count * 3] = cosf(d[24] / 2);
+        spot[count * 3 + 1] = cosf(d[25] / 2);
+        spot[count * 3 + 2] = d[20];
+        count++;
+    }
+    glUniform1i(loc.u_lightCount, count);
+    glUniform1iv(loc.u_lightType, 8, types);
+    glUniform4fv(loc.u_lightDiffuse, 8, diffuse);
+    glUniform4fv(loc.u_lightSpecular, 8, specular);
+    glUniform4fv(loc.u_lightAmbient, 8, ambient);
+    glUniform3fv(loc.u_lightPosition, 8, position);
+    glUniform3fv(loc.u_lightDirection, 8, direction);
+    glUniform4fv(loc.u_lightAtten, 8, atten);
+    glUniform3fv(loc.u_lightSpot, 8, spot);
+}
+
+void multiply(float* out, const float* a, const float* b);
+
+// Puts the device state into GL state and the uniforms of the fixed-function shader.
+void applyState(CPU* cpu, Device* device, const VertexLayout& layout, U32 fvf) {
+    State& s = state();
+    const DeviceState& st = device->state;
+    const U32* rs = st.rs;
+    Surface* rt = device->target;
+    bool full = device->changed || s.appliedDevice != device || s.appliedFvf != fvf;
+    if (full) {
+        glUseProgram(s.program);
+        float vpW = (float)std::max<U32>(st.viewport[2], 1), vpH = (float)std::max<U32>(st.viewport[3], 1);
+        if (layout.rhw) {
+            glViewport(0, 0, rt->width, rt->height);
+            glDepthRangef(0.0f, 1.0f);
+        } else {
+            glViewport(st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3]);
+            glDepthRangef(asFloat(st.viewport[4]), asFloat(st.viewport[5]));
+        }
+        glUniform1i(loc.u_rhw, layout.rhw ? 1 : 0);
+        glUniform2f(loc.u_rtSize, (float)rt->width, (float)rt->height);
+        glUniform2f(loc.u_vpSize, vpW, vpH);
+        glUniform1i(loc.u_hasDiffuse, layout.diffuse >= 0 ? 1 : 0);
+        glUniform1i(loc.u_hasSpecular, layout.specular >= 0 ? 1 : 0);
+        bool lighting = rs[137] && !layout.rhw;
+        glUniform1i(loc.u_lighting, lighting ? 1 : 0);
+        if (!layout.rhw) {
+            float wv[16], wvp[16];
+            multiply(wv, st.transforms[1], st.transforms[2]);
+            multiply(wvp, wv, st.transforms[3]);
+            glUniformMatrix4fv(loc.u_wv, 1, GL_FALSE, wv);
+            glUniformMatrix4fv(loc.u_wvp, 1, GL_FALSE, wvp);
+        }
+        if (lighting) {
+            float material[17];
+            memcpy(material, st.material, sizeof(material));
+            glUniform4fv(loc.u_matDiffuse, 1, &material[0]);
+            glUniform4fv(loc.u_matAmbient, 1, &material[4]);
+            glUniform4fv(loc.u_matSpecular, 1, &material[8]);
+            glUniform4fv(loc.u_matEmissive, 1, &material[12]);
+            glUniform1f(loc.u_matPower, material[16]);
+            bool vertexColour = rs[141] != 0;
+            glUniform4i(loc.u_matSource, vertexColour ? rs[145] : 0, vertexColour ? rs[147] : 0,
+                        vertexColour ? rs[146] : 0, vertexColour ? rs[148] : 0);
+            float ambient[4];
+            colourOf(rs[139], ambient);
+            glUniform4fv(loc.u_ambient, 1, ambient);
+            glUniform1i(loc.u_specularLight, rs[29] ? 1 : 0);
+            glUniform1i(loc.u_localViewer, rs[142] ? 1 : 0);
+            applyLights(st);
+        }
+        int fogMode = 0;
+        if (rs[28]) {
+            if (rs[35]) {
+                fogMode = (int)rs[35] + 1;
+            } else if (layout.rhw || !rs[140]) {
+                fogMode = 1;
+            } else {
+                fogMode = (int)rs[140] + 1;
+            }
+        }
+        float fogStart = asFloat(rs[36]), fogEnd = asFloat(rs[37]);
+        if (fogEnd == fogStart) {
+            fogEnd = fogStart + 0.0001f;
+        }
+        glUniform1i(loc.u_fogMode, fogMode);
+        glUniform3f(loc.u_fogParams, fogStart, fogEnd, asFloat(rs[38]));
+        glUniform1i(loc.u_rangeFog, rs[48] ? 1 : 0);
+        glUniform1i(loc.u_fog, fogMode ? 1 : 0);
+        float colour[4];
+        colourOf(rs[34], colour);
+        glUniform3fv(loc.u_fogColor, 1, colour);
+        colourOf(rs[60], colour);
+        glUniform4fv(loc.u_tfactor, 1, colour);
+        glUniform1i(loc.u_specularAdd, rs[29] ? 1 : 0);
+        glUniform1i(loc.u_alphaFunc, rs[15] ? (GLint)rs[25] : 8);
+        glUniform1f(loc.u_alphaRef, (rs[24] & 0xff) / 255.0f);
+
+        bool depth = rt->boundDepth != 0;
+        if (rs[7] && depth) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(compareFunc(rs[23]));
+        } else {
+            glDisable(GL_DEPTH_TEST);
+        }
+        glDepthMask(rs[14] && depth ? GL_TRUE : GL_FALSE);
+        if (rs[27]) {
+            glEnable(GL_BLEND);
+            if (rs[19] == 12) {
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            } else if (rs[19] == 13) {
+                glBlendFunc(GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA);
+            } else {
+                glBlendFunc(blendFactor(rs[19]), blendFactor(rs[20]));
+            }
+        } else {
+            glDisable(GL_BLEND);
+        }
+        if (rs[22] == 2) {
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_FRONT);
+        } else if (rs[22] == 3) {
+            glEnable(GL_CULL_FACE);
+            glCullFace(GL_BACK);
+        } else {
+            glDisable(GL_CULL_FACE);
+        }
+        glFrontFace(GL_CCW);
+        if (rs[47]) {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(0.0f, -2.0f * (float)rs[47]);
+        } else {
+            glDisable(GL_POLYGON_OFFSET_FILL);
+        }
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, rt->format.a ? GL_TRUE : GL_FALSE);
+        if (rs[52]) {
+            notImplemented(M_IDirect3DDevice7_SetRenderState, DD_OK);  // TODO: stencil
+        }
+        s.appliedDevice = device;
+        s.appliedFvf = fvf;
+        device->changed = false;
+    }
+
+    // Texture stages: every draw, as texture contents change without a state change.
+    Surface* textures[2] = {bindStage(cpu, device, 0, rs[41] != 0), bindStage(cpu, device, 1, false)};
+    GLint colour[8] = {}, alpha[8] = {};
+    bool enabled = true;
+    for (U32 i = 0; i < 2; i++) {
+        const U32* tss = st.tss[i];
+        U32 cop = enabled ? tss[1] : 1, ca1 = tss[2], ca2 = tss[3];
+        U32 aop = tss[4], aa1 = tss[5], aa2 = tss[6];
+        if (cop == 1) {
+            enabled = false;
+        } else if (!textures[i]) {
+            if (invalidOp(cop, ca1, ca2)) {
+                cop = 2;
+                ca1 = 1;
+            }
+            if (invalidOp(aop, aa1, aa2)) {
+                aop = 2;
+                aa1 = 1;
+            }
+        }
+        colour[i * 4] = (GLint)cop;
+        colour[i * 4 + 1] = (GLint)ca1;
+        colour[i * 4 + 2] = (GLint)ca2;
+        colour[i * 4 + 3] = (GLint)(tss[11] & 7);
+        alpha[i * 4] = (GLint)aop;
+        alpha[i * 4 + 1] = (GLint)aa1;
+        alpha[i * 4 + 2] = (GLint)aa2;
+    }
+    glUniform4iv(loc.u_color, 2, colour);
+    glUniform4iv(loc.u_alpha, 2, alpha);
+    glUniform1i(loc.u_colorKey, rs[41] && textures[0] && textures[0]->hasSrcKey ? 1 : 0);
+}
+
+GLenum primitiveMode(U32 type) {
+    switch (type) {
+    case 1: return GL_POINTS;
+    case 2: return GL_LINES;
+    case 3: return GL_LINE_STRIP;
+    case 4: return GL_TRIANGLES;
+    case 5: return GL_TRIANGLE_STRIP;
+    case 6: return GL_TRIANGLE_FAN;
+    default: return 0xffffffff;
+    }
+}
+
+void vertexAttribute(GLuint index, S32 offset, GLint size, GLenum type, GLboolean normalized, U32 stride, U32 base,
+                     float x, float y, float z, float w) {
+    if (offset < 0) {
+        glDisableVertexAttribArray(index);
+        glVertexAttrib4f(index, x, y, z, w);
+        return;
+    }
+    glEnableVertexAttribArray(index);
+    glVertexAttribPointer(index, size, type, normalized, stride, (void*)(uintptr_t)(base + offset));
+}
+
+// DrawPrimitive and its relatives: vertices from guest memory or a vertex buffer, 16-bit indices.
+U32 drawPrimitive(CPU* cpu, Device* device, U32 type, U32 fvf, U32 vertices, U32 vertexCount, U32 indices,
+                  U32 indexCount, VertexBuffer* vb, U32 startVertex) {
+    State& s = state();
+    GLenum mode = primitiveMode(type);
+    if (mode == 0xffffffff) {
+        return DDERR_INVALIDPARAMS;
+    }
+    if (!vertexCount || (indices && !indexCount)) {
+        return DD_OK;
+    }
+    if (!ensureGL(cpu, device->ddraw) || !ensurePrograms()) {
+        return DDERR_GENERIC;
+    }
+    if (!bindTarget(cpu, device->target)) {
+        return DDERR_GENERIC;
+    }
+    VertexLayout layout = layoutOf(fvf);
+    U32 base = 0;
+    if (vb) {
+        if (!vb->memory) {
+            return DD_OK;
+        }
+        if (!vb->buffer) {
+            glGenBuffers(1, &vb->buffer);
+            vb->dirty = true;
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, vb->buffer);
+        if (vb->dirty) {
+            s.staging.resize(vb->size);
+            cpu->memory->memcpy(s.staging.data(), vb->memory, vb->size);
+            glBufferData(GL_ARRAY_BUFFER, vb->size, s.staging.data(), GL_DYNAMIC_DRAW);
+            vb->dirty = false;
+        }
+        base = startVertex * layout.stride;
+    } else {
+        U32 bytes = vertexCount * layout.stride;
+        s.staging.resize(bytes);
+        cpu->memory->memcpy(s.staging.data(), vertices, bytes);
+        glBindBuffer(GL_ARRAY_BUFFER, s.streamVertices);
+        glBufferData(GL_ARRAY_BUFFER, bytes, s.staging.data(), GL_STREAM_DRAW);
+    }
+    applyState(cpu, device, layout, fvf);
+    U32 stride = layout.stride;
+    vertexAttribute(0, layout.position, layout.rhw ? 4 : 3, GL_FLOAT, GL_FALSE, stride, base, 0, 0, 0, 1);
+    vertexAttribute(1, layout.normal, 3, GL_FLOAT, GL_FALSE, stride, base, 0, 0, 0, 0);
+    vertexAttribute(2, layout.diffuse, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, base, 1, 1, 1, 1);
+    vertexAttribute(3, layout.specular, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, base, 0, 0, 0, 1);
+    vertexAttribute(4, layout.tex[0], layout.texSize[0], GL_FLOAT, GL_FALSE, stride, base, 0, 0, 0, 1);
+    vertexAttribute(5, layout.tex[1], layout.texSize[1], GL_FLOAT, GL_FALSE, stride, base, 0, 0, 0, 1);
+    if (indices) {
+        s.staging.resize(indexCount * 2);
+        cpu->memory->memcpy(s.staging.data(), indices, indexCount * 2);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s.streamIndices);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexCount * 2, s.staging.data(), GL_STREAM_DRAW);
+        glDrawElements(mode, indexCount, GL_UNSIGNED_SHORT, nullptr);
+    } else {
+        glDrawArrays(mode, 0, vertexCount);
+    }
+    device->target->gpuDirty = true;
+    if (device->draws++ == 0) {
+        klog_fmt("d3d7: first draw, FVF %x, %d vertices, GL error %x", fvf, vertexCount, glGetError());
+    }
     return DD_OK;
 }
 
@@ -1576,6 +2715,10 @@ U32 deviceCall(CPU* cpu, U32 id) {
         return DDERR_INVALIDOBJECT;
     }
     DeviceState& st = device->state;
+    if (id != M_IDirect3DDevice7_DrawPrimitive && id != M_IDirect3DDevice7_DrawIndexedPrimitive &&
+        id != M_IDirect3DDevice7_DrawPrimitiveVB && id != M_IDirect3DDevice7_DrawIndexedPrimitiveVB) {
+        device->changed = true;
+    }
     switch (id) {
     case M_IDirect3DDevice7_BeginScene:
         if (device->inScene) {
@@ -1697,7 +2840,7 @@ U32 deviceCall(CPU* cpu, U32 id) {
             U32 directional = 3;
             memcpy(&data[0], &directional, 4);
             data[1] = data[2] = data[3] = 1.0f;  // diffuse white
-            data[12] = 1.0f;                     // direction (0, 0, 1)
+            data[18] = 1.0f;                     // direction (0, 0, 1)
             memcpy(light.data, data, sizeof(data));
             light.set = true;
         }
@@ -1737,6 +2880,13 @@ U32 deviceCall(CPU* cpu, U32 id) {
         target(device).tss[ARG(2)][ARG(3)] = ARG(4);
         if (StateMask* m = recordMask(device)) {
             m->tss[ARG(2) * 32 + ARG(3)] = true;
+        }
+        if (ARG(3) == 12) {
+            // D3DTSS_ADDRESS sets ADDRESSU and ADDRESSV.
+            target(device).tss[ARG(2)][13] = target(device).tss[ARG(2)][14] = ARG(4);
+            if (StateMask* m = recordMask(device)) {
+                m->tss[ARG(2) * 32 + 13] = m->tss[ARG(2) * 32 + 14] = true;
+            }
         }
         return DD_OK;
     case M_IDirect3DDevice7_GetTextureStageState:
@@ -1834,13 +2984,22 @@ U32 deviceCall(CPU* cpu, U32 id) {
         }
         return DD_OK;
     case M_IDirect3DDevice7_DrawPrimitive:
+        return drawPrimitive(cpu, device, ARG(2), ARG(3), ARG(4), ARG(5), 0, 0, nullptr, 0);
     case M_IDirect3DDevice7_DrawIndexedPrimitive:
+        return drawPrimitive(cpu, device, ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), ARG(7), nullptr, 0);
     case M_IDirect3DDevice7_DrawPrimitiveVB:
-    case M_IDirect3DDevice7_DrawIndexedPrimitiveVB:
+    case M_IDirect3DDevice7_DrawIndexedPrimitiveVB: {
+        VertexBuffer* vb = lookup<VertexBuffer>(ARG(3));
+        if (!vb) {
+            return DDERR_INVALIDPARAMS;
+        }
+        bool indexed = id == M_IDirect3DDevice7_DrawIndexedPrimitiveVB;
+        return drawPrimitive(cpu, device, ARG(2), vb->fvf, 0, ARG(5), indexed ? ARG(6) : 0, indexed ? ARG(7) : 0, vb,
+                             ARG(4));
+    }
     case M_IDirect3DDevice7_DrawPrimitiveStrided:
     case M_IDirect3DDevice7_DrawIndexedPrimitiveStrided:
-        // TODO: draw (steps 2 and 3).
-        device->draws++;
+        // TODO: strided vertices; the game does not use them.
         return notImplemented(id, DD_OK);
     case M_IDirect3DDevice7_PreLoad:
     case M_IDirect3DDevice7_SetClipStatus:
